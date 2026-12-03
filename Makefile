@@ -58,6 +58,16 @@ n1: build
 mutate:
 	@bash scripts/mutate.sh
 
+FORMAL_UNITS = rr_arbiter output_port_ctrl
+formal:
+	@for u in $(FORMAL_UNITS); do echo "== formal/$$u"; (cd formal/$$u && bash run.sh) || exit 1; done
+
+formal-mutate:
+	@for u in $(FORMAL_UNITS); do for m in formal/$$u/mut/*.sv; do \
+	  r=$$(cd formal/$$u && DUT=mut/$$(basename $$m) EXTRA=-DNO_HELPER bash run.sh ../../rtl 14 | grep -c FAILED); \
+	  if [ "$$r" -gt 0 ]; then echo "caught  $$m"; else echo "MISSED  $$m"; fi; done; done
+
 clean:
 	rm -rf build
-.PHONY: all lint build arb fifo sys unit regress selftest n1 mutate clean
+	rm -f formal/*/model.smt2 formal/*/cover.smt2 formal/*/opc_fv.sv
+.PHONY: all lint build arb fifo sys unit regress selftest n1 mutate clean formal formal-mutate
