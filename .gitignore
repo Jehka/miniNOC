@@ -11,3 +11,7 @@ vivado_*.zip
 obj_dir/
 __pycache__/
 *.pyc
+# Formal (generated)
+formal/*/model.smt2
+formal/*/cover.smt2
+formal/*/opc_fv.sv
