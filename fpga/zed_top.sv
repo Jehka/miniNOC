@@ -47,7 +47,10 @@ module zed_top
   // ---------------- reset: power-on + button, synchronised release
   logic [3:0] por = '0;
   logic [2:0] btn_sync;
-  logic       rst_n;
+  // v0.4: once the arbitration loop was cut, this one register driving every
+  // synchronous reset became the worst path (1 LUT, 94% routing). Let Vivado
+  // replicate it so each copy drives a local group of flops.
+  (* max_fanout = 64 *) logic rst_n;
   always_ff @(posedge clk) begin
     btn_sync <= {btn_sync[1:0], BTNC};
     if (btn_sync[2] || !mmcm_locked) por <= '0;   // held in reset until locked

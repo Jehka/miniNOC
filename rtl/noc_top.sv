@@ -30,7 +30,9 @@ module noc_top
   logic [N_OUT-1:0]             sw_out_valid, sw_credit;
   // v0.4: switch outputs push and are always accepted (credits guarantee room).
   // Kept as a constant so observers written for v0.3 (tb_noc_top) still work.
+  /* verilator lint_off UNUSEDSIGNAL */   // [8], [9] are read only by the testbench
   logic [N_OUT-1:0]             sw_out_ready;
+  /* verilator lint_on UNUSEDSIGNAL */
   assign sw_out_ready = '1;
   logic [N_EP-1:0]              framing;
 
