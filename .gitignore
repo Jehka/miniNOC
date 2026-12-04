@@ -15,3 +15,5 @@ __pycache__/
 formal/*/model.smt2
 formal/*/cover.smt2
 formal/*/opc_fv.sv
+formal/noc_switch/*_fv.sv
+formal/noc_switch/pkg_*.sv
