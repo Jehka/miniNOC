@@ -99,7 +99,7 @@ memory writes at half rate. `FIFO_DEPTH=2` still works but caps that endpoint's 
 |---|---|
 | `output_port_ctrl` | `owner_o = owner_q` only (no combinational `gnt_idx` path out); allocation writes `owner_q`/`locked_q`; chained re-allocation (3.2); requests restricted to SOP heads; new `cnt` credit counter and `credit_i` input |
 | `noc_switch` | `h_ready` from registers only (3.3); per-output output register `out_q`/`out_v_q`; ports: `out_ready` becomes `credit_i` |
-| `rr_arbiter` | unchanged; mask the current owner during chained re-allocation (done in `output_port_ctrl`) |
+| `rr_arbiter` | no longer used by `output_port_ctrl`: the round-robin scan, with the owner masked and the start at owner + 1 for chained re-allocation, now lives inside `output_port_ctrl`. Kept in the repo with its unit test |
 | `endpoint_port` | RX side: `sw_rx_ready` removed; `sw_rx_credit` = registered pulse on RX FIFO pop |
 | `noc_top` | mem request queue `DEPTH 2 -> 4`, plus a credit pulse when the adapter accepts; SINK credit tied off (unlimited) |
 | `noc_pkg` | add `CREDIT_W` (enough bits for the deepest consumer) |
