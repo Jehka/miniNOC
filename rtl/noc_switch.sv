@@ -59,8 +59,8 @@ module noc_switch
   always_comb begin
     h_ready = '0;
     for (int o = 0; o < N_OUT; o++)
-      if (have[o] && out_ready[o] && route[owner[o]] == OUT_IW'(o))
-        h_ready[owner[o]] = 1'b1;
+      if (have[o] && out_ready[o])
+            h_ready[owner[o]] = 1'b1;
   end
 
 `ifndef SYNTHESIS
