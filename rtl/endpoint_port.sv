@@ -1,5 +1,8 @@
 // endpoint_port.sv -- TX/RX FIFO wrapper with ingress sanitizing (spec v0.2 sec 3, 11)
 //
+// v0.4: the switch pushes into the RX FIFO (no ready); this port returns one
+// registered credit pulse per flit the user takes out of the RX FIFO.
+//
 // Ingress rules (so the switch only ever sees well-framed streams):
 //  * SRC_ID is overwritten with ID on every header flit.
 //  * A flit without SOP while no packet is open is a stray: it is accepted
@@ -31,8 +34,8 @@ module endpoint_port
   output logic              sw_tx_valid,
   input  logic              sw_tx_ready,
   input  logic [FLIT_W-1:0] sw_rx_flit,
-  input  logic              sw_rx_valid,
-  output logic              sw_rx_ready,
+  input  logic              sw_rx_valid,      // push: the switch only sends with a credit
+  output logic              sw_rx_credit,
   output logic              err_framing_o
 );
   localparam int AW = $clog2(FIFO_DEPTH);
@@ -42,6 +45,7 @@ module endpoint_port
   logic [DATA_W-1:0] tx_d;
   logic [FLIT_W-1:0] tx_flit, rx_flit;
   logic [AW:0]       unused_cnt_tx, unused_cnt_rx;
+  logic              rx_fifo_in_ready;
 
   assign stray    = tx_valid && !tx_sop && !tx_open;
   assign hdr      = tx_sop && !tx_open;
@@ -67,9 +71,20 @@ module endpoint_port
 
   sync_fifo #(.WIDTH(FLIT_W), .DEPTH(FIFO_DEPTH)) u_rx_fifo (
     .clk, .rst_n,
-    .in_data_i (sw_rx_flit),  .in_valid_i (sw_rx_valid),        .in_ready_o (sw_rx_ready),
+    .in_data_i (sw_rx_flit),  .in_valid_i (sw_rx_valid),        .in_ready_o (rx_fifo_in_ready),
     .out_data_o(rx_flit),     .out_valid_o(rx_valid),           .out_ready_i(rx_ready),
     .count_o   (unused_cnt_rx));
+
+  // one credit per flit removed by the user
+  always_ff @(posedge clk) begin
+    if (!rst_n) sw_rx_credit <= 1'b0;
+    else        sw_rx_credit <= rx_valid && rx_ready;
+  end
+
+`ifndef SYNTHESIS
+  always_ff @(posedge clk) if (rst_n)
+    assert (!sw_rx_valid || rx_fifo_in_ready) else $error("endpoint_port %0d: RX push into a full FIFO (credit bug)", ID);
+`endif
 
   assign rx_sop  = rx_flit[FLIT_W-1];
   assign rx_eop  = rx_flit[FLIT_W-2];

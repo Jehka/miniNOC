@@ -1,113 +1,103 @@
-// fv_output_port_ctrl.sv -- formal harness for miniNOC output_port_ctrl (N = 9).
+// fv_output_port_ctrl.sv -- formal harness for the v0.4 output_port_ctrl (N = 9):
+// registered allocation, chained re-allocation, credit counter.
 //
 // Environment (how noc_switch drives one output port):
-//   A1  a head flit that is offered to this output but not taken stays put:
-//       if req[i] and input i did not transfer this cycle, then next cycle
-//       req[i] is still set and eop[i] is unchanged (FIFO head is stable).
+//   A1  a head that asks for this output (a SOP head routed here) keeps asking
+//       until this port allocates it: req[i] stays set unless i became owner
+//   A2  a transfer happens only when the port says send, and only from the owner
+//       (xfer_i = send_o && owner's head valid -- the head is free here)
+//   A3  credits come from a consumer buffer of CREDITS entries that drains at
+//       arbitrary times and returns one registered credit per flit removed
 //
 // Properties:
-//   P1  stall stability: a stalled flit stays offered, from the same input
-//   P2  lock stability: while locked, the owner never changes until its eop transfers
-//   P3  no interleaving: every transfer is from the owner (no mid-packet switch)
-//   P4  no transfer without a valid head flit from that input
-//   P5  work conservation: unlocked with a request pending => some input selected
-//   P6  packet-level fairness: while input W waits, at most N-1 other packets
-//       complete before W owns the port
+//   P1  send only while locked and holding a credit
+//   P2  the owner never changes while locked, except at its own last transfer
+//   P3  a consumer buffer never overflows (credit counter is sound)
+//   P4  work conservation: unlocked with a request pending => locked next cycle
+//   P5  packet-level fairness: while input W waits, at most N-1 other packets
+//       complete before W is allocated (cover shows the bound is reached)
+import noc_pkg::*;
 module fv_output_port_ctrl(input wire clk);
   localparam int N  = 9;
   localparam int IW = $clog2(N);
+  localparam int CREDITS = 4;
+  localparam int CW = $clog2(CREDITS + 1);
 
   reg rst_n = 1'b0;
   always @(posedge clk) rst_n <= 1'b1;
 
   (* anyseq *) wire [N-1:0] req;
-  (* anyseq *) wire [N-1:0] eop;
-  (* anyseq *) wire         out_ready;
+  (* anyseq *) wire         hv;        // owner's head valid this cycle
+  (* anyseq *) wire         eop;
+  (* anyseq *) wire         c_try;
+  reg                       credit_q;
 
   wire [IW-1:0] owner;
-  wire          have, out_valid, locked;
+  wire          send, locked;
+  wire          xfer = send && hv;                              // A2
 
-  output_port_ctrl #(.N(N)) dut (
-    .clk(clk), .rst_n(rst_n), .req_i(req), .eop_i(eop), .out_ready_i(out_ready),
-    .owner_o(owner), .have_o(have), .out_valid_o(out_valid), .locked_o(locked));
+  output_port_ctrl #(.N(N), .CREDITS(CREDITS)) dut (
+    .clk(clk), .rst_n(rst_n), .req_i(req), .xfer_i(xfer), .eop_i(eop), .credit_i(credit_q),
+    .owner_o(owner), .send_o(send), .locked_o(locked));
 
-  wire xfer = out_valid && out_ready;
-  wire done = xfer && eop[owner];
+  wire done = xfer && eop;
 
   // ---------------- environment ----------------
-  reg [N-1:0] req_q, eop_q, taken_q;
-  reg         past_ok = 1'b0;
-  always @(posedge clk) begin
-    past_ok <= rst_n;
-    req_q   <= req;
-    eop_q   <= eop;
-    taken_q <= xfer ? (1 << owner) : '0;
-  end
+  reg  [N-1:0] req_q = '0;
+  reg          lk_q = 1'b0, done_q = 1'b0;
+  reg [IW-1:0] own_q;
+  always @(posedge clk) begin req_q <= rst_n ? req : '0; lk_q <= rst_n && locked; own_q <= owner; done_q <= rst_n && done; end
+  // allocated last cycle: locked now with owner i, and was not locked to i before
+  wire [N-1:0] got;
   genvar g;
   generate for (g = 0; g < N; g++) begin : env
-    always @* if (rst_n && past_ok && req_q[g] && !taken_q[g])
-      assume (req[g] && eop[g] == eop_q[g]);                              // A1
+    assign got[g] = locked && owner == g && !(lk_q && own_q == g);
+    always @* if (rst_n && req_q[g] && !got[g]) assume (req[g]);  // A1
   end endgenerate
 
-  // ---------------- P1: stall stability ----------------
-  reg          stall_q = 1'b0;
-  reg [IW-1:0] stall_owner_q;
+  reg [3:0] occ;
+  wire pop = c_try && occ != 0;
   always @(posedge clk) begin
-    stall_q       <= rst_n && out_valid && !out_ready;
-    stall_owner_q <= owner;
+    if (!rst_n) begin occ <= 4'd0; credit_q <= 1'b0; end
+    else begin occ <= occ + xfer - pop; credit_q <= pop; end
   end
-  always @* if (rst_n && stall_q) assert (out_valid && owner == stall_owner_q);
 
-  // ---------------- P2/P3: lock stability, no interleaving ----------------
-  reg          lk_q = 1'b0;
-  reg [IW-1:0] lk_owner_q;
-  reg          lk_done_q;
-  always @(posedge clk) begin
-    lk_q       <= rst_n && locked;
-    lk_owner_q <= owner;
-    lk_done_q  <= done;
-  end
-  // owner held from one locked cycle to the next unless the packet finished
-  always @* if (rst_n && lk_q && !lk_done_q && have) assert (locked && owner == lk_owner_q);   // P2
-  always @* if (rst_n && locked && xfer) assert (owner == lk_owner_q || !lk_q || lk_done_q);    // P3
-
-  // ---------------- P4/P5 ----------------
+  // ---------------- properties ----------------
+  reg pending_q = 1'b0;                                  // unlocked with a request
+  always @(posedge clk) pending_q <= rst_n && !locked && (|req);
   always @* if (rst_n) begin
-    assert (!out_valid || req[owner]);                     // P4
-    assert (!have || owner < N);
-    assert (locked || !(|req) || have);                    // P5
+    if (send) assert (locked);                                                    // P1
+    if (xfer) assert (occ < CREDITS);                                             // P3
+    assert (occ <= CREDITS);
+    if (lk_q && !done_q) assert (locked && owner == own_q);                       // P2
+    if (pending_q) assert (locked);                                               // P4
   end
 
-  // ---------------- P6: packet-level fairness ----------------
   (* anyconst *) wire [IW-1:0] W;
   always @* assume (W < N);
-
-  wire w_owns = have && owner == W;
+  wire w_owns = locked && owner == W;
   reg [IW:0] others;
   always @(posedge clk) begin
     if (!rst_n || !req[W] || w_owns) others <= '0;
     else if (done)                   others <= others + 1'b1;
   end
-  always @* if (rst_n) assert (others <= N-1);              // P6
+  always @* if (rst_n) assert (others <= N-1);                                    // P5
 
 `ifdef COVER
-  // Reachability: the P6 bound is tight (W really can wait behind N-1 packets),
-  // and a stalled multi-flit packet can complete.
   always @* if (rst_n) cover (others == N-1);
-  always @* if (rst_n) cover (lk_q && !lk_done_q && done && stall_q);
 `endif
 
 `ifndef NO_HELPER
-  // Inductive strengthening (not a claim in itself). ptr is tied to
-  // dut.u_arb.rr_ptr by the run script. While W waits:
-  //   unlocked:          others + dist(ptr, W)          <= N-1
-  //   locked by o != W:  others + 1 + dist(o+1, W)      <= N-1
+  // inductive strengthening (not claims); ptr tied to dut.ptr_q by the run script
   (* keep *) wire [IW-1:0] ptr;
+  (* keep *) wire [CW-1:0] cnt;
   wire [IW-1:0] onext = (owner == N-1) ? '0 : owner + 1'b1;
   wire [IW:0] d_ptr = (W >= ptr)   ? (W - ptr)   : (W + N - ptr);
   wire [IW:0] d_own = (W >= onext) ? (W - onext) : (W + N - onext);
   always @* if (rst_n) begin
     assert (ptr < N);
+    if (locked) assert (owner < N);
+    assert (cnt + occ + credit_q == CREDITS);
     if (req[W] && !w_owns) begin
       if (!locked) assert (others + d_ptr <= N-1);
       else         assert (others + 1 + d_own <= N-1);

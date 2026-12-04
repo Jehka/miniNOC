@@ -22,10 +22,16 @@ module noc_top
   output logic [31:0]                   stat_framing_errs,  // stray / nested-SOP flits at ingress
   output logic [31:0]                   stat_rx_pkts        // packets delivered to endpoint RX FIFOs
 );
+  localparam int MEMQ_DEPTH = 4;   // memory request queue (v0.4: >= credit round trip)
+
   logic [N_IN-1:0][FLIT_W-1:0]  sw_in_flit;
   logic [N_IN-1:0]              sw_in_valid, sw_in_ready, bad_dst;
   logic [N_OUT-1:0][FLIT_W-1:0] sw_out_flit;
-  logic [N_OUT-1:0]             sw_out_valid, sw_out_ready;
+  logic [N_OUT-1:0]             sw_out_valid, sw_credit;
+  // v0.4: switch outputs push and are always accepted (credits guarantee room).
+  // Kept as a constant so observers written for v0.3 (tb_noc_top) still work.
+  logic [N_OUT-1:0]             sw_out_ready;
+  assign sw_out_ready = '1;
   logic [N_EP-1:0]              framing;
 
   for (genvar e = 0; e < N_EP; e++) begin : g_ep
@@ -36,14 +42,14 @@ module noc_top
       .rx_data(rx_data[e]), .rx_valid(rx_valid[e]), .rx_ready(rx_ready[e]),
       .rx_sop(rx_sop[e]),   .rx_eop(rx_eop[e]),
       .sw_tx_flit(sw_in_flit[e]),  .sw_tx_valid(sw_in_valid[e]),  .sw_tx_ready(sw_in_ready[e]),
-      .sw_rx_flit(sw_out_flit[e]), .sw_rx_valid(sw_out_valid[e]), .sw_rx_ready(sw_out_ready[e]),
+      .sw_rx_flit(sw_out_flit[e]), .sw_rx_valid(sw_out_valid[e]), .sw_rx_credit(sw_credit[e]),
       .err_framing_o(framing[e]));
   end
 
-  noc_switch u_sw (
+  noc_switch #(.EP_CREDITS(FIFO_DEPTH), .MEM_CREDITS(MEMQ_DEPTH)) u_sw (
     .clk, .rst_n,
     .in_flit(sw_in_flit), .in_valid(sw_in_valid), .in_ready(sw_in_ready),
-    .out_flit(sw_out_flit), .out_valid(sw_out_valid), .out_ready(sw_out_ready),
+    .out_flit(sw_out_flit), .out_valid(sw_out_valid), .credit_i(sw_credit),
     .bad_dst_o(bad_dst));
 
   // Memory request channel is registered before the adapter. Without this the
@@ -51,16 +57,29 @@ module noc_top
   // arbiter -> 9:1 mux, which cost ~9.5 ns of the failing v0.2 path on xc7z020.
   // A depth-2 FIFO is a full skid buffer: no combinational path crosses it and
   // throughput is unchanged (the adapter is one-request-at-a-time anyway).
+  // v0.4: depth 4 = the credit round trip, so writes keep full rate (spec 3.5);
+  // one registered credit per flit the adapter accepts.
   logic [FLIT_W-1:0] memq_flit;
-  logic              memq_valid, memq_ready;
-  logic [1:0]        unused_memq_cnt;
+  logic              memq_valid, memq_ready, memq_in_ready;
+  logic [2:0]        unused_memq_cnt;
 
-  sync_fifo #(.WIDTH(FLIT_W), .DEPTH(2)) u_mem_req_skid (
+  sync_fifo #(.WIDTH(FLIT_W), .DEPTH(MEMQ_DEPTH)) u_mem_req_skid (
     .clk, .rst_n,
     .in_data_i (sw_out_flit[MEM_PORT]), .in_valid_i (sw_out_valid[MEM_PORT]),
-    .in_ready_o(sw_out_ready[MEM_PORT]),
+    .in_ready_o(memq_in_ready),
     .out_data_o(memq_flit), .out_valid_o(memq_valid), .out_ready_i(memq_ready),
     .count_o   (unused_memq_cnt));
+
+  logic mem_credit_q;
+  always_ff @(posedge clk) begin
+    if (!rst_n) mem_credit_q <= 1'b0;
+    else        mem_credit_q <= memq_valid && memq_ready;
+  end
+  assign sw_credit[MEM_PORT] = mem_credit_q;
+`ifndef SYNTHESIS
+  always_ff @(posedge clk) if (rst_n)
+    assert (!sw_out_valid[MEM_PORT] || memq_in_ready) else $error("noc_top: push into full memory queue (credit bug)");
+`endif
 
   // memory
   logic              mem_we, mem_re;
@@ -77,8 +96,8 @@ module noc_top
     .clk, .we(mem_we), .waddr(mem_waddr), .wdata(mem_wdata),
     .re(mem_re), .raddr(mem_raddr), .rdata(mem_rdata));
 
-  // sink: always ready
-  assign sw_out_ready[SINK_PORT] = 1'b1;
+  // sink: always ready, no credit counter (output_port_ctrl INF)
+  assign sw_credit[SINK_PORT] = 1'b0;
 
   // ---------------------------------------------------------------- counters
   // Pipelined in two stages. These are ILA/debug statistics with no functional

@@ -1,72 +1,106 @@
-// output_port_ctrl.sv -- per-output RR arbitration with lock-on-grant (spec v0.2 sec 6)
+// output_port_ctrl.sv -- per-output allocation + credit counter (spec v0.4 sec 3)
 //
-// UNLOCKED: grant = rr scan of req from rr_ptr. The winner is locked at the
-//           end of the cycle it is first granted, whether or not its header
-//           transferred -- so the offered flit on this output can never switch
-//           to another input while stalled (fixes v0.1 stability hole).
-// LOCKED:   only owner may transfer; req from owner may drop (its FIFO ran dry
-//           mid-packet) without losing the lock.
-// Release:  on accepted last flit (eop). rr_ptr <= owner + 1.
+// v0.4 splits allocation from traversal so nothing that depends on this cycle's
+// arbitration reaches an input's pop:
+//   ALLOCATE  (cycle t)  : while unlocked, round-robin over SOP heads routed
+//                          here; the winner is written to owner_q / locked_q.
+//   TRAVERSE  (t+1 ..)   : send_o = locked_q && credit; the switch pops the
+//                          owner's head when send_o is set and the head is valid.
+//   RELEASE              : on the owner's EOP transfer. In that same cycle the
+//                          next owner may be allocated (chained, no bubble);
+//                          the current owner is masked and the scan starts at
+//                          owner + 1, exactly as if the pointer had already moved.
+//   CREDITS              : cnt = free slots in the consumer's buffer. -1 per
+//                          transfer, +1 per credit_i pulse. INF = consumer that
+//                          is always ready (SINK): no counter.
+// Every output of this module is a register except send_o, which is a 2-input
+// AND of registers.
 module output_port_ctrl
   import noc_pkg::*;
 #(
-  parameter int N  = N_IN,
-  localparam int IW = $clog2(N)
+  parameter int N       = N_IN,
+  parameter int CREDITS = 16,        // consumer buffer depth
+  parameter bit INF     = 1'b0,      // 1 = consumer always ready (no credit counter)
+  localparam int IW = $clog2(N),
+  localparam int CW = $clog2(CREDITS + 1)
 ) (
   input  logic          clk,
   input  logic          rst_n,
-  input  logic [N-1:0]  req_i,      // input i has a valid head flit routed here
-  input  logic [N-1:0]  eop_i,      // eop bit of each input's head flit
-  input  logic          out_ready_i,
-  output logic [IW-1:0] owner_o,    // mux select
-  output logic          have_o,     // an input is selected (locked or granted)
-  output logic          out_valid_o,
+  input  logic [N-1:0]  req_i,      // input i: valid SOP head flit routed here
+  input  logic          xfer_i,     // owner's head popped this cycle (send_o && valid)
+  input  logic          eop_i,      // that flit is the packet's last
+  input  logic          credit_i,   // consumer freed one buffer slot
+  output logic [IW-1:0] owner_o,
+  output logic          send_o,     // owner may pop this cycle
   output logic          locked_o
 );
-  logic [N-1:0]  gnt;
-  logic [IW-1:0] gnt_idx, owner_q;
-  logic          gnt_valid, locked, xfer, done;
+  logic          locked_q;
+  logic [IW-1:0] owner_q, ptr_q;
+  logic          done, any;
+  logic [IW-1:0] start, pick;
+  logic [N-1:0]  req_m;
 
-  rr_arbiter #(.N(N)) u_arb (
-    .clk, .rst_n, .req_i,
-    .release_i(done), .release_idx_i(owner_o),
-    .gnt_o(gnt), .gnt_idx_o(gnt_idx), .gnt_valid_o(gnt_valid));
+  assign done = xfer_i && eop_i;
 
-  assign owner_o     = locked ? owner_q : gnt_idx;
-  assign have_o      = locked || gnt_valid;
-  assign out_valid_o = have_o && req_i[owner_o];
-  assign xfer        = out_valid_o && out_ready_i;
-  assign done        = xfer;
-  assign locked_o    = locked;
+  // Owner is masked: its own next packet waits behind the round robin like any
+  // other input (and a header-only packet being popped now still shows SOP).
+  always_comb begin
+    req_m = req_i;
+    if (locked_q) req_m[owner_q] = 1'b0;
+  end
+  assign start = done ? ((int'(owner_q) == N-1) ? '0 : owner_q + 1'b1) : ptr_q;
+
+  // round-robin scan from start
+  always_comb begin
+    automatic int idx;
+    pick = '0;
+    for (int k = N-1; k >= 0; k--) begin
+      idx = int'(start) + k;
+      if (idx >= N) idx -= N;
+      if (req_m[idx]) pick = IW'(idx);
+    end
+  end
+  assign any = |req_m;
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
-      locked  <= 1'b0;
-      owner_q <= '0;
+      locked_q <= 1'b0;
+      owner_q  <= '0;
+      ptr_q    <= '0;
+    end else if (!locked_q) begin
+      if (any) begin locked_q <= 1'b1; owner_q <= pick; end
     end else if (done) begin
-      locked  <= 1'b0;
-    end else if (!locked && gnt_valid) begin
-      locked  <= 1'b1;
-      owner_q <= gnt_idx;
+      ptr_q <= start;                                // owner + 1
+      if (any) owner_q  <= pick;                     // chained: stay locked
+      else     locked_q <= 1'b0;
     end
   end
 
-`ifndef SYNTHESIS
-  logic [N-1:0] unused_gnt;
-  assign unused_gnt = gnt;
-  logic          stall_q;
-  logic [IW-1:0] stall_owner_q;
-  always_ff @(posedge clk) begin
-    if (!rst_n) stall_q <= 1'b0;
-    else begin
-      if (stall_q) begin
-        assert (have_o && owner_o == stall_owner_q && out_valid_o)
-          else $error("output_port_ctrl: offered flit withdrawn or owner changed during stall");
+  generate
+    if (INF) begin : g_inf
+      assign send_o = locked_q;
+      logic unused_credit;
+      assign unused_credit = credit_i;
+    end else begin : g_cnt
+      logic [CW-1:0] cnt_q;          // free slots in the consumer's buffer
+      always_ff @(posedge clk) begin
+        if (!rst_n) cnt_q <= CW'(CREDITS);
+        else        cnt_q <= cnt_q - CW'(xfer_i) + CW'(credit_i);
       end
-      stall_q       <= out_valid_o && !out_ready_i;
-      stall_owner_q <= owner_o;
-      assert (!locked || int'(owner_q) < N) else $error("output_port_ctrl: bad owner");
+      assign send_o = locked_q;
+`ifndef SYNTHESIS
+      always_ff @(posedge clk) if (rst_n)
+        assert (cnt_q <= CW'(CREDITS)) else $error("output_port_ctrl: credit overflow");
+`endif
     end
+  endgenerate
+
+  assign owner_o  = owner_q;
+  assign locked_o = locked_q;
+
+`ifndef SYNTHESIS
+  always_ff @(posedge clk) if (rst_n) begin
+    assert (!xfer_i || send_o) else $error("output_port_ctrl: transfer without send");
   end
 `endif
 endmodule
