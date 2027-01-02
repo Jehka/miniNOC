@@ -64,7 +64,7 @@ def set_clock(wt: Path, mhz: float) -> None:
 
 
 def parse_run(outdir: Path, log: str, period: float) -> dict:
-    m = re.search(r"SWEEP_WNS\s+(-?[\d.]+)", log)
+    m = re.search(r"^SWEEP_WNS\s+(-?[\d.]+)", log, re.M)
     if not m:
         return {"status": "failed (no WNS in log)"}
     wns = float(m.group(1))
@@ -94,7 +94,7 @@ def run_one(ref: str, wt: Path, place: str, period: float) -> dict:
                         "-source", str(FLOW), "-tclargs", str(out), place, DIRECTIVES[place]],
                        cwd=wt, capture_output=True, text=True)
     log = p.stdout + p.stderr
-    src = re.search(r"SWEEP_SOURCE\s+(\S+)", log)
+    src = re.search(r"^SWEEP_SOURCE\s+(\S+)", log, re.M)
     if src and Path(src.group(1)).resolve() != wt.resolve():
         return {"ref": ref, "place": place, "status": f"wrong tree: {src.group(1)}"}
     r = {"ref": ref, "place": place, **parse_run(out, log, period)}
@@ -110,11 +110,26 @@ def main():
     ap.add_argument("--mhz", type=float, default=100.0)
     ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--keep-worktrees", action="store_true")
+    ap.add_argument("--reparse", action="store_true",
+                    help="no Vivado: rebuild results.csv / summary.md from the logs of an earlier sweep")
     a = ap.parse_args()
+    period = 1000.0 / a.mhz
+
+    if a.reparse:
+        results = []
+        for ref in a.refs:
+            for d in a.directives:
+                out = SWEEP / ref.replace("/", "_") / d
+                logf = out / "vivado.log"
+                if not logf.exists():
+                    results.append({"ref": ref, "place": d, "status": "missing log"})
+                    continue
+                results.append({"ref": ref, "place": d, **parse_run(out, logf.read_text(errors="replace"), period)})
+        write_results(results, a, period)
+        return
 
     if shutil.which("vivado") is None:
         sys.exit("vivado not on PATH: source <vivado>/settings64.sh first")
-    period = 1000.0 / a.mhz
     SWEEP.mkdir(parents=True, exist_ok=True)
 
     trees = {}
@@ -130,6 +145,10 @@ def main():
             for wt in trees.values():
                 sh(["git", "worktree", "remove", "--force", str(wt)], cwd=ROOT, check=False)
 
+    write_results(results, a, period)
+
+
+def write_results(results, a, period):
     fields = ["ref", "place", "status", "wns_ns", "fmax_mhz", "met", "levels", "path_ns",
               "route_pct", "lut", "ff", "src", "dst"]
     with open(SWEEP / "results.csv", "w", newline="") as f:
@@ -147,7 +166,7 @@ def main():
             continue
         fm = [r["fmax_mhz"] for r in ok]
         lv = sorted({r.get("levels") for r in ok if r.get("levels") is not None})
-        lines.append(f"| {ref} | {len(ok)} | {min(fm)} | {statistics.median(fm)} | {max(fm)} | "
+        lines.append(f"| {ref} | {len(ok)} | {min(fm)} | {round(statistics.median(fm), 1)} | {max(fm)} | "
                      f"{sum(r['met'] for r in ok)}/{len(ok)} | {', '.join(map(str, lv))} |")
     lines += ["", "| Version | Directive | WNS (ns) | Fmax (MHz) | Levels | Routing % | LUTs | FFs | Worst path |",
               "|---|---|---|---|---|---|---|---|---|"]
